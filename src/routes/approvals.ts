@@ -11,7 +11,7 @@ import { runnerConfigured } from '../services/runner';
 export const approvalsRouter = Router();
 approvalsRouter.use(requireUser);
 
-const COLS = 'id, project_id, connector_id, platform, operation, payload, affected_paths, risk, risk_reason, summary, status, execution_status, execution_result, execution_attempts, execution_started_at, execution_finished_at, execution_last_error, created_at, decided_at';
+const COLS = 'id, project_id, connector_id, platform, operation, payload, affected_paths, risk, risk_reason, summary, status, execution_status, execution_result, execution_key, execution_attempts, execution_started_at, execution_finished_at, execution_last_error, created_at, decided_at';
 // Lists omit the (possibly large) proposed file body; the detail endpoint returns it as a diff.
 const slim = (a: any) => (a.operation === 'write_file' ? { ...a, payload: { ...a.payload, content: undefined } } : a);
 

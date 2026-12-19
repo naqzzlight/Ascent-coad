@@ -24,7 +24,20 @@ test('runner journal survives save/load and corrupt state fails closed', async (
   const file = path.join(dir, 'jobs.json');
   const snapshot = { jobs: { x: { id: 'x', status: 'failed', dir: '/tmp/x', projectId: 'p', type: 'command', logs: ['failure'], error: 'boom', createdAt: 1 } }, queue: [] };
   await saveSnapshot(file, snapshot);
-  assert.deepStrictEqual(await loadSnapshot(file), snapshot);
+  assert.deepStrictEqual(await loadSnapshot(file), { ...snapshot, version: 1 });
   await fs.writeFile(file, '{broken');
-  assert.deepStrictEqual(await loadSnapshot(file), { jobs: {}, queue: [] });
+  await assert.rejects(() => loadSnapshot(file), /Unexpected token|JSON/);
+});
+
+test('interrupted arbitrary commands require reconciliation and are not requeued', () => {
+  const recovered = recoverSnapshot({
+    jobs: { c: { id: 'c', status: 'running', dir: '/tmp/c', projectId: 'p', type: 'command', command: 'rm -rf important', logs: [], createdAt: 1 } },
+    queue: [],
+  });
+  assert.strictEqual(recovered.jobs.c.status, 'reconciliation_required');
+  assert.deepStrictEqual(recovered.queue, []);
+});
+
+test('invalid journal structure is rejected, not treated as empty state', async () => {
+  await assert.rejects(() => loadSnapshot('/does/not/exist/jobs.json'));
 });

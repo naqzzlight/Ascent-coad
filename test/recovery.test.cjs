@@ -20,6 +20,9 @@ test('approved operations left by a crash are recoverable, including finalizatio
   for (const state of ['none', 'running', 'finalizing', 'recoverable']) assert.ok(approvalNeedsRecovery('approved', state));
   assert.ok(!approvalNeedsRecovery('rejected', 'running'));
   assert.ok(!approvalNeedsRecovery('approved', 'done'));
+  const m5 = fs.readFileSync(path.join(__dirname, '../supabase/migrations/005_execution_reconciliation.sql'), 'utf8');
+  assert.match(m5, /reconciliation_required/);
+  assert.match(m5, /approvals_execution_key_idx/);
 });
 
 test('duplicate approval payloads produce the same idempotency key despite object order', () => {

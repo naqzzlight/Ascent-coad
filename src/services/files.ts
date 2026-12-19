@@ -118,12 +118,18 @@ export async function writeFilesAtomic(projectId: string, entries: Record<string
   const rows = normalized.map((item) => ({ project_id: projectId, path: item.path, sha256: blobs[item.path], size_bytes: Buffer.byteLength(item.content, 'utf8'), updated_at: new Date().toISOString() }));
   const { error } = await supabaseAdmin.from('project_files').upsert(rows);
   if (!error) {
-    await supabaseAdmin.from('projects').update({ updated_at: new Date().toISOString() }).eq('id', projectId);
+    const { error: projectError } = await supabaseAdmin.from('projects').update({ updated_at: new Date().toISOString() }).eq('id', projectId);
+    if (projectError) throw new HttpError(500, 'Files saved but project metadata update failed; reconciliation required');
     return rows;
   }
   // Recover the affected index rows. Blobs are content-addressed and harmless if orphaned.
-  await supabaseAdmin.from('project_files').delete().eq('project_id', projectId).in('path', paths);
-  if (before?.length) await supabaseAdmin.from('project_files').upsert(before);
+  const { error: deleteError } = await supabaseAdmin.from('project_files').delete().eq('project_id', projectId).in('path', paths);
+  const { error: restoreError } = before?.length
+    ? await supabaseAdmin.from('project_files').upsert(before)
+    : { error: null };
+  if (deleteError || restoreError) {
+    throw new HttpError(500, `Atomic file write failed and rollback was incomplete (${deleteError?.message ?? restoreError?.message ?? 'unknown rollback error'}); reconciliation required`);
+  }
   throw new HttpError(500, 'Atomic file write failed; previous files were restored');
 }
 

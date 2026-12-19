@@ -7,7 +7,7 @@ import { collectContents, commit, deleteFile, readFile, writeFile, writeFilesAto
 import { runnerConfigured, runnerRequest } from './runner';
 
 export type Operation = 'delete_file' | 'write_file' | 'run_command' | 'install_dependency' | 'build_preview';
-type ExecStatus = 'done' | 'failed' | 'not_configured' | 'running' | 'recoverable';
+type ExecStatus = 'done' | 'failed' | 'not_configured' | 'running' | 'recoverable' | 'reconciliation_required';
 const stable = (v: any): any => Array.isArray(v) ? v.map(stable) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, stable(v[k])])) : v;
 export const approvalRequestKey = (a: { ownerId: string; projectId: string; connectorId: string; operation: Operation; payload: Record<string, unknown>; affectedPaths: string[] }) =>
   createHash('sha256').update(JSON.stringify(stable({ ownerId: a.ownerId, projectId: a.projectId, connectorId: a.connectorId, operation: a.operation, payload: a.payload, affectedPaths: a.affectedPaths }))).digest('hex');
@@ -52,7 +52,7 @@ async function execute(approval: any): Promise<{ status: ExecStatus; result: any
       }
       case 'build_preview': {
         if (!runnerConfigured()) return { status: 'not_configured', result: { note: 'Execution runner not configured; nothing was built.' } };
-        const b = await startBuild(approval.owner_id, approval.project_id, actor);
+        const b = await startBuild(approval.owner_id, approval.project_id, actor, approval.execution_key);
         return { status: 'done', result: { buildId: b.id } };
       }
       case 'run_command':
@@ -61,7 +61,7 @@ async function execute(approval: any): Promise<{ status: ExecStatus; result: any
         const files = await collectContents(approval.project_id);
         const isInstall = approval.operation === 'install_dependency';
         const job = await runnerRequest<{ jobId: string }>('POST', '/jobs', {
-          type: isInstall ? 'install' : 'command', projectId: approval.project_id,
+          type: isInstall ? 'install' : 'command', projectId: approval.project_id, executionKey: approval.execution_key,
           ...(isInstall ? { package: approval.payload.package } : { command: approval.payload.command }), files,
         });
         return { status: 'running', result: { jobId: job.jobId } };
@@ -69,7 +69,12 @@ async function execute(approval: any): Promise<{ status: ExecStatus; result: any
       default: return { status: 'failed', result: { error: 'Unknown operation' } };
     }
   } catch (e: any) {
-    return { status: 'recoverable', result: { error: String(e?.message ?? 'Execution failed').slice(0, 1000), retryable: true } };
+    const message = String(e?.message ?? 'Execution failed').slice(0, 1000);
+    // A command may have reached the runner before the response was lost; never replay it blindly.
+    if (['run_command', 'install_dependency', 'build_preview'].includes(approval.operation)) {
+      return { status: 'reconciliation_required', result: { error: message, retryable: false, reconciliationRequired: true, executionKey: approval.execution_key } };
+    }
+    return { status: 'recoverable', result: { error: message, retryable: true } };
   }
 }
 
@@ -82,10 +87,10 @@ async function setExecution(approvalId: string, patch: Record<string, unknown>, 
 export async function refreshExecution(ownerId: string, approvalId: string) {
   const { data: ap } = await supabaseAdmin.from('approvals').select('*').eq('id', approvalId).eq('owner_id', ownerId).maybeSingle();
   if (!ap) throw new HttpError(404, 'Approval not found');
-  if (!['running', 'recoverable'].includes(ap.execution_status)) return ap;
+  if (!['none', 'running', 'recoverable', 'finalizing'].includes(ap.execution_status)) return ap;
   const jobId = (ap.execution_result as any)?.jobId;
   if (!jobId) {
-    const { data } = await setExecution(ap.id, { execution_status: 'recoverable', execution_last_error: 'Missing runner job id', execution_result: { retryable: true } });
+    const { data } = await setExecution(ap.id, { execution_status: ['run_command', 'install_dependency'].includes(ap.operation) ? 'reconciliation_required' : 'recoverable', execution_last_error: 'Missing runner job id', execution_result: { retryable: false, reconciliationRequired: ['run_command', 'install_dependency'].includes(ap.operation), executionKey: ap.execution_key } }, ['none', 'running', 'recoverable', 'finalizing']);
     return data ?? ap;
   }
   const j = await runnerRequest<{ status: string; logs?: string[]; error?: string; changedFiles?: Record<string, string> }>('GET', `/jobs/${encodeURIComponent(jobId)}?projectId=${ap.project_id}`);
@@ -119,12 +124,19 @@ export async function recoverApprovedApprovals() {
   // A process crash can leave finalization half-done. Re-open stale finalizers safely.
   await supabaseAdmin.from('approvals').update({ execution_status: 'recoverable', execution_last_error: 'Recovered after process restart' })
     .eq('status', 'approved').eq('execution_status', 'finalizing').lt('execution_started_at', new Date(Date.now() - 60_000).toISOString());
-  const { data } = await supabaseAdmin.from('approvals').select('*').eq('status', 'approved').in('execution_status', ['running', 'recoverable']).limit(50);
-  for (const ap of data ?? []) {
-    if (['run_command', 'install_dependency'].includes(ap.operation)) await refreshExecution(ap.owner_id, ap.id).catch(() => undefined);
+  const { data } = await supabaseAdmin.from('approvals').select('*').eq('status', 'approved').in('execution_status', ['none', 'running', 'recoverable', 'finalizing']).limit(50);
+  for (const raw of data ?? []) {
+    // Backfill an identity before any retry so legacy rows cannot create duplicate runner jobs.
+    let ap = raw;
+    if (!ap.execution_key) {
+      const { data: keyed } = await supabaseAdmin.from('approvals').update({ execution_key: `approval:${ap.id}` })
+        .eq('id', ap.id).is('execution_key', null).select('*').maybeSingle();
+      ap = keyed ?? { ...ap, execution_key: `approval:${ap.id}` };
+    }
+    if (['run_command', 'install_dependency'].includes(ap.operation) && ap.execution_result?.jobId) await refreshExecution(ap.owner_id, ap.id).catch(() => undefined);
     else {
       const r = await execute(ap);
-      await supabaseAdmin.from('approvals').update({ execution_status: r.status, execution_result: r.result, execution_finished_at: r.status !== 'running' ? new Date().toISOString() : null }).eq('id', ap.id).in('execution_status', ['running', 'recoverable']);
+      await supabaseAdmin.from('approvals').update({ execution_status: r.status, execution_result: r.result, execution_finished_at: r.status !== 'running' ? new Date().toISOString() : null }).eq('id', ap.id).in('execution_status', ['none', 'running', 'recoverable', 'finalizing']);
     }
   }
 }
@@ -139,12 +151,12 @@ export async function decide(ownerId: string, approvalId: string, decision: 'app
     return data;
   }
   // The approval is only considered complete after execution reaches a terminal state.
-  const { data, error } = await supabaseAdmin.from('approvals').update({ status: 'approved', decided_at: new Date().toISOString(), execution_status: 'running', execution_started_at: new Date().toISOString(), execution_attempts: 1, execution_result: { phase: 'executing' } })
+  const { data, error } = await supabaseAdmin.from('approvals').update({ status: 'approved', decided_at: new Date().toISOString(), execution_status: 'running', execution_started_at: new Date().toISOString(), execution_attempts: 1, execution_key: `approval:${approvalId}`, execution_result: { phase: 'executing', executionKey: `approval:${approvalId}` } })
     .eq('id', approvalId).eq('owner_id', ownerId).eq('status', 'pending').select('*').maybeSingle();
   if (error) throw new HttpError(500, 'Could not update approval');
   if (!data) throw new HttpError(409, 'Approval not found or already decided');
   const r = await execute(data);
-  const { data: final } = await supabaseAdmin.from('approvals').update({ execution_status: r.status, execution_result: r.result, execution_finished_at: r.status === 'running' ? null : new Date().toISOString(), execution_last_error: r.status === 'recoverable' ? r.result?.error : null })
+  const { data: final } = await supabaseAdmin.from('approvals').update({ execution_status: r.status, execution_result: r.result, execution_finished_at: r.status === 'running' ? null : new Date().toISOString(), execution_last_error: ['recoverable', 'reconciliation_required'].includes(r.status) ? r.result?.error : null })
     .eq('id', approvalId).eq('execution_status', 'running').select('*').maybeSingle();
   const out = final ?? data;
   await logActivity(ownerId, data.project_id, { type: 'user', label: 'You' }, 'approval.approved', { approvalId, operation: data.operation, execution: out.execution_status });

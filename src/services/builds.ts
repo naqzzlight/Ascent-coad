@@ -7,7 +7,7 @@ import { DEFAULT_QUOTA, MAX_BUILD_ATTEMPTS, redactError, retryAllowed } from '..
 
 const TERMINAL = new Set(['ready', 'failed']);
 
-export async function startBuild(ownerId: string, projectId: string, actor: Actor) {
+export async function startBuild(ownerId: string, projectId: string, actor: Actor, executionKey?: string) {
   const { data: quota } = await supabaseAdmin.from('user_quotas').select('max_concurrent_builds').eq('owner_id', ownerId).maybeSingle();
   const { count } = await supabaseAdmin.from('builds').select('id', { count: 'exact', head: true })
     .eq('owner_id', ownerId).in('status', ['queued', 'installing', 'building']);
@@ -16,7 +16,7 @@ export async function startBuild(ownerId: string, projectId: string, actor: Acto
   }
   const files = await collectContents(projectId);
   const v = await latestVersion(projectId);
-  const job = await runnerRequest<{ jobId: string }>('POST', '/jobs', { type: 'build', projectId, files });
+  const job = await runnerRequest<{ jobId: string }>('POST', '/jobs', { type: 'build', projectId, executionKey, files });
   const { data, error } = await supabaseAdmin.from('builds').insert({
     project_id: projectId, owner_id: ownerId, runner_job_id: job.jobId, version_number: v?.number ?? null,
     attempt: 1, max_attempts: MAX_BUILD_ATTEMPTS,

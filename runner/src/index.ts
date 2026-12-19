@@ -5,7 +5,7 @@ import { mkdir, readFile, realpath, rm, stat, writeFile } from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { safeRelPath, validPackage, verifySignature } from './sign';
-import { loadSnapshot, saveSnapshot, type DurableJob } from './persistence';
+import { loadSnapshot, saveSnapshot, quarantineCorruptJournal, type DurableJob } from './persistence';
 
 const env = (k: string, d?: string) => process.env[k] || d;
 const need = (k: string) => { const v = env(k); if (!v) { console.error(`Missing env var ${k}`); process.exit(1); } return v; };
@@ -23,28 +23,30 @@ const TIMEOUT_MS = Number(env('JOB_TIMEOUT_SECONDS', '180')) * 1000;
 const TTL_MS = Number(env('JOB_TTL_MINUTES', '60')) * 60_000;
 const WORK = env('WORK_DIR', path.join(os.tmpdir(), 'ascent-runner'))!;
 const STATE_FILE = env('STATE_FILE', path.join(WORK, 'jobs.json'))!;
+const PERSISTENCE_ROOT = env('PERSISTENCE_ROOT');
 const MAX_FILES = 3000;
 
-type Status = 'queued' | 'installing' | 'building' | 'running' | 'ready' | 'done' | 'failed';
+type Status = 'queued' | 'installing' | 'building' | 'running' | 'ready' | 'done' | 'failed' | 'reconciliation_required';
 interface Job {
   id: string; projectId: string; type: 'build' | 'command' | 'install'; status: Status; logs: string[];
   error?: string; previewDir?: string; changedFiles?: Record<string, string>; createdAt: number; dir: string;
-  command?: string; pkg?: string;
+  command?: string; pkg?: string; executionKey?: string;
 }
 const jobs = new Map<string, Job>();
 const queue: Job[] = [];
 let active = 0;
-let persistChain = Promise.resolve();
+let persistChain: Promise<void> = Promise.resolve();
 
-const persist = () => {
-  const snapshot = { jobs: Object.fromEntries(jobs) as Record<string, DurableJob>, queue: queue.map((j) => j.id) };
-  persistChain = persistChain.then(() => saveSnapshot(STATE_FILE, snapshot)).catch((e) => console.error('runner state persistence failed', e));
+const persist = (): Promise<void> => {
+  const snapshot = { version: 1 as const, jobs: Object.fromEntries(jobs) as Record<string, DurableJob>, queue: queue.map((j) => j.id) };
+  persistChain = persistChain.then(() => saveSnapshot(STATE_FILE, snapshot));
+  return persistChain;
 };
 
 const log = (j: Job, line: string) => {
   for (const l of line.split('\n')) if (l.trim()) j.logs.push(l.slice(0, 500));
   if (j.logs.length > 500) j.logs.splice(0, j.logs.length - 500);
-  persist();
+  void persist().catch((e) => console.error('runner state persistence failed', e));
 };
 
 /** One container per step: no network unless asked, no capabilities, read-only root, resource-limited. */
@@ -160,6 +162,11 @@ api.post('/jobs', async (req, res) => {
   if (entries.length > MAX_FILES) return res.status(413).json({ error: 'Too many files' });
   if (b.type === 'install' && !(typeof b.package === 'string' && validPackage(b.package))) return res.status(400).json({ error: 'Invalid package name' });
   if (b.type === 'command' && !(typeof b.command === 'string' && b.command.length <= 500)) return res.status(400).json({ error: 'Invalid command' });
+  const executionKey = typeof b.executionKey === 'string' && /^[a-zA-Z0-9._:-]{1,160}$/.test(b.executionKey) ? b.executionKey : undefined;
+  if (executionKey) {
+    const existing = [...jobs.values()].find((j) => j.executionKey === executionKey && j.projectId === b.projectId);
+    if (existing) return res.status(200).json({ jobId: existing.id, status: existing.status, existing: true });
+  }
   if (queue.length >= 20) return res.status(429).json({ error: 'Runner busy' });
 
   const id = randomBytes(16).toString('hex'); // unguessable; also the preview subdomain
@@ -173,10 +180,15 @@ api.post('/jobs', async (req, res) => {
     await writeFile(full, content);
   }
   await chmodAll(dir);
-  const job: Job = { id, projectId: b.projectId, type: b.type, status: 'queued', logs: [], createdAt: Date.now(), dir, command: b.command, pkg: b.package };
+  const job: Job = { id, projectId: b.projectId, type: b.type, status: 'queued', logs: [], createdAt: Date.now(), dir, command: b.command, pkg: b.package, executionKey };
   jobs.set(id, job);
   queue.push(job);
-  persist();
+  try { await persist(); } catch (e: any) {
+    jobs.delete(id);
+    const i = queue.indexOf(job); if (i >= 0) queue.splice(i, 1);
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    return res.status(503).json({ error: 'Runner state could not be durably persisted' });
+  }
   pump();
   res.status(202).json({ jobId: id, status: job.status });
 });
@@ -260,10 +272,25 @@ setInterval(() => {
 
 async function start() {
   await mkdir(WORK, { recursive: true });
-  const restored = await loadSnapshot(STATE_FILE);
+  const workReal = await realpath(WORK);
+  const stateParent = await realpath(path.dirname(STATE_FILE)).catch(() => '');
+  if (!stateParent || !workReal) throw new Error('Persistent WORK_DIR/STATE_FILE storage is unavailable');
+  if (PERSISTENCE_ROOT) {
+    const root = await realpath(PERSISTENCE_ROOT);
+    if (!(workReal === root || workReal.startsWith(root + path.sep)) || !(stateParent === root || stateParent.startsWith(root + path.sep))) throw new Error('WORK_DIR and STATE_FILE must be inside PERSISTENCE_ROOT');
+  } else if (env('NODE_ENV') === 'production' && (workReal.startsWith('/tmp/') || stateParent.startsWith('/tmp/'))) {
+    throw new Error('Production runner requires persistent WORK_DIR/STATE_FILE; configure PERSISTENCE_ROOT');
+  }
+  let restored;
+  try { restored = await loadSnapshot(STATE_FILE); }
+  catch (e: any) {
+    const backup = await quarantineCorruptJournal(STATE_FILE);
+    console.error(`Runner journal invalid; quarantined at ${backup}: ${e?.message ?? e}`);
+    restored = { version: 1 as const, jobs: {}, queue: [] };
+  }
   for (const job of Object.values(restored.jobs)) jobs.set(job.id, job as Job);
   for (const id of restored.queue) { const job = jobs.get(id); if (job) queue.push(job); }
-  persist();
+  await persist();
   pump();
   app.listen(PORT, () => console.log(`Ascent runner on :${PORT}`));
 }
