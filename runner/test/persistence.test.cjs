@@ -3,7 +3,7 @@ const assert = require('node:assert');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
-const { loadSnapshot, saveSnapshot, recoverSnapshot } = require('../dist/persistence.js');
+const { loadSnapshot, saveSnapshot, recoverSnapshot, createPersistenceScheduler } = require('../dist/persistence.js');
 
 test('runner restart requeues interrupted jobs and preserves terminal results/logs', () => {
   const recovered = recoverSnapshot({
@@ -40,4 +40,17 @@ test('interrupted arbitrary commands require reconciliation and are not requeued
 
 test('invalid journal structure is rejected, not treated as empty state', async () => {
   await assert.rejects(() => loadSnapshot('/does/not/exist/jobs.json'));
+});
+
+test('persistence scheduler recovers after one write failure and reports degraded state', async () => {
+  let attempts = 0;
+  const scheduler = createPersistenceScheduler(async () => {
+    attempts += 1;
+    if (attempts === 1) throw new Error('disk temporarily unavailable');
+  });
+  await assert.rejects(() => scheduler.persist(), /disk temporarily unavailable/);
+  assert.strictEqual(scheduler.getHealth().status, 'degraded');
+  await scheduler.persist();
+  assert.strictEqual(attempts, 2);
+  assert.strictEqual(scheduler.getHealth().status, 'healthy');
 });

@@ -25,6 +25,7 @@ Without it, those endpoints return `not_configured`.
 - Jobs and files are deleted after `JOB_TTL_MINUTES`. The journal is structurally validated, atomically replaced, and corrupt journals are quarantined instead of silently treated as empty.
 - `build`/`install` jobs may be retried after restart; arbitrary `command` jobs enter `reconciliation_required` after interruption and are never blindly replayed.
 - Runner job creation is durably journaled before HTTP 202 is returned. `executionKey` makes repeated submissions return the existing job.
+- If journal persistence fails, `/health` returns HTTP 503 with `ok: false` and `persistence.status: "degraded"`; the next persistence attempt is allowed to recover the runner.
 
 ## Limits you should know
 - The runner process talks to Docker, which is root-equivalent on that host: run it on a dedicated machine with nothing else on it.

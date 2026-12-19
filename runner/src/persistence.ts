@@ -79,3 +79,29 @@ export async function quarantineCorruptJournal(file: string) {
   await copyFile(file, backup).catch(() => undefined);
   return backup;
 }
+
+export type PersistenceHealth = { status: 'healthy' | 'degraded'; lastError?: string; degradedSince?: string };
+
+/**
+ * Serializes journal writes without permanently poisoning the queue after one failure.
+ * A failed write is still rejected to its caller, but the next call starts after the
+ * rejected promise and gets a fresh chance to persist.
+ */
+export function createPersistenceScheduler(save: () => Promise<void>) {
+  let chain: Promise<void> = Promise.resolve();
+  let health: PersistenceHealth = { status: 'healthy' };
+  const persist = () => {
+    chain = chain.catch(() => undefined).then(async () => {
+      try {
+        await save();
+        health = { status: 'healthy' };
+      } catch (e: any) {
+        if (health.status !== 'degraded') health.degradedSince = new Date().toISOString();
+        health = { ...health, status: 'degraded', lastError: String(e?.message ?? e).slice(0, 500) };
+        throw e;
+      }
+    });
+    return chain;
+  };
+  return { persist, getHealth: () => ({ ...health }) };
+}

@@ -5,7 +5,7 @@ import { mkdir, readFile, realpath, rm, stat, writeFile } from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { safeRelPath, validPackage, verifySignature } from './sign';
-import { loadSnapshot, saveSnapshot, quarantineCorruptJournal, type DurableJob } from './persistence';
+import { createPersistenceScheduler, loadSnapshot, saveSnapshot, quarantineCorruptJournal, type DurableJob } from './persistence';
 
 const env = (k: string, d?: string) => process.env[k] || d;
 const need = (k: string) => { const v = env(k); if (!v) { console.error(`Missing env var ${k}`); process.exit(1); } return v; };
@@ -35,18 +35,17 @@ interface Job {
 const jobs = new Map<string, Job>();
 const queue: Job[] = [];
 let active = 0;
-let persistChain: Promise<void> = Promise.resolve();
-
-const persist = (): Promise<void> => {
+const persistence = createPersistenceScheduler(() => {
   const snapshot = { version: 1 as const, jobs: Object.fromEntries(jobs) as Record<string, DurableJob>, queue: queue.map((j) => j.id) };
-  persistChain = persistChain.then(() => saveSnapshot(STATE_FILE, snapshot));
-  return persistChain;
-};
+  return saveSnapshot(STATE_FILE, snapshot);
+});
+const persist = persistence.persist;
+const persistBestEffort = () => { void persist().catch((e) => console.error('runner state persistence failed', e)); };
 
 const log = (j: Job, line: string) => {
   for (const l of line.split('\n')) if (l.trim()) j.logs.push(l.slice(0, 500));
   if (j.logs.length > 500) j.logs.splice(0, j.logs.length - 500);
-  void persist().catch((e) => console.error('runner state persistence failed', e));
+  persistBestEffort();
 };
 
 /** One container per step: no network unless asked, no capabilities, read-only root, resource-limited. */
@@ -85,12 +84,12 @@ async function runJob(j: Job) {
     if (j.type === 'build') {
       if (await exists(path.join(j.dir, 'package.json'))) {
         j.status = 'installing';
-        persist();
+        persistBestEffort();
         // Network is needed only here, and install scripts are disabled.
         let code = await dockerRun(j, 'install', { network: true }, ['npm', 'install', '--ignore-scripts', '--no-audit', '--no-fund']);
         if (code) throw new Error('Dependency install failed');
         j.status = 'building';
-        persist();
+        persistBestEffort();
         await chmodAll(j.dir);
         code = await dockerRun(j, 'build', { network: false }, ['npm', 'run', 'build']);
         if (code) throw new Error('Build failed');
@@ -105,10 +104,10 @@ async function runJob(j: Job) {
         throw new Error('Project has neither package.json nor index.html');
       }
       j.status = 'ready';
-      persist();
+      persistBestEffort();
     } else if (j.type === 'install') {
       j.status = 'installing';
-      persist();
+      persistBestEffort();
       const before = await readFile(path.join(j.dir, 'package.json'), 'utf8').catch(() => null);
       if (before === null) throw new Error('Project has no package.json');
       const code = await dockerRun(j, 'install', { network: true }, ['npm', 'install', '--ignore-scripts', '--no-audit', '--no-fund', j.pkg!]);
@@ -118,11 +117,11 @@ async function runJob(j: Job) {
         const after = await readFile(path.join(j.dir, f), 'utf8').catch(() => null);
         if (after !== null && (f !== 'package.json' || after !== before)) j.changedFiles[f] = after;
       }
-      persist();
+      persistBestEffort();
       j.status = 'done';
     } else {
       j.status = 'running';
-      persist();
+      persistBestEffort();
       const code = await dockerRun(j, 'cmd', { network: false }, ['sh', '-c', j.command!]); // runs INSIDE the container
       if (code) throw new Error(`Command exited with code ${code}`);
       j.status = 'done';
@@ -130,10 +129,10 @@ async function runJob(j: Job) {
   } catch (e: any) {
     j.status = 'failed';
     j.error = e?.message ?? 'Job failed';
-    persist();
+    persistBestEffort();
   } finally {
     active--;
-    persist();
+    persistBestEffort();
     pump();
   }
 }
@@ -256,7 +255,11 @@ app.use((req, res, next) => {
   }
   next();
 });
-app.get('/health', (_req, res) => res.json({ ok: true, active, queued: queue.length }));
+app.get('/health', (_req, res) => {
+  const persistenceHealth = persistence.getHealth();
+  const degraded = persistenceHealth.status === 'degraded';
+  res.status(degraded ? 503 : 200).json({ ok: !degraded, active, queued: queue.length, persistence: persistenceHealth });
+});
 app.use(api);
 
 // Expire jobs and delete their files.
@@ -265,7 +268,7 @@ setInterval(() => {
     if (Date.now() - j.createdAt > TTL_MS && !['queued', 'installing', 'building', 'running'].includes(j.status)) {
       jobs.delete(id);
       void rm(j.dir, { recursive: true, force: true });
-      persist();
+      persistBestEffort();
     }
   }
 }, 60_000).unref();
