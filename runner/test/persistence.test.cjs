@@ -1,0 +1,30 @@
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { loadSnapshot, saveSnapshot, recoverSnapshot } = require('../dist/persistence.js');
+
+test('runner restart requeues interrupted jobs and preserves terminal results/logs', () => {
+  const recovered = recoverSnapshot({
+    jobs: {
+      a: { id: 'a', status: 'running', dir: '/tmp/a', projectId: 'p', type: 'install', logs: ['before'], createdAt: 1 },
+      b: { id: 'b', status: 'done', dir: '/tmp/b', projectId: 'p', type: 'install', logs: ['done'], changedFiles: { 'package.json': '{}' }, createdAt: 1 },
+    },
+    queue: [],
+  });
+  assert.strictEqual(recovered.jobs.a.status, 'queued');
+  assert.deepStrictEqual(recovered.queue, ['a']);
+  assert.strictEqual(recovered.jobs.b.status, 'done');
+  assert.deepStrictEqual(recovered.jobs.b.changedFiles, { 'package.json': '{}' });
+});
+
+test('runner journal survives save/load and corrupt state fails closed', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ascent-state-'));
+  const file = path.join(dir, 'jobs.json');
+  const snapshot = { jobs: { x: { id: 'x', status: 'failed', dir: '/tmp/x', projectId: 'p', type: 'command', logs: ['failure'], error: 'boom', createdAt: 1 } }, queue: [] };
+  await saveSnapshot(file, snapshot);
+  assert.deepStrictEqual(await loadSnapshot(file), snapshot);
+  await fs.writeFile(file, '{broken');
+  assert.deepStrictEqual(await loadSnapshot(file), { jobs: {}, queue: [] });
+});

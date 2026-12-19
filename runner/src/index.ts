@@ -5,6 +5,7 @@ import { mkdir, readFile, realpath, rm, stat, writeFile } from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { safeRelPath, validPackage, verifySignature } from './sign';
+import { loadSnapshot, saveSnapshot, type DurableJob } from './persistence';
 
 const env = (k: string, d?: string) => process.env[k] || d;
 const need = (k: string) => { const v = env(k); if (!v) { console.error(`Missing env var ${k}`); process.exit(1); } return v; };
@@ -21,6 +22,7 @@ const MAX_JOBS = Number(env('MAX_CONCURRENT_JOBS', '2'));
 const TIMEOUT_MS = Number(env('JOB_TIMEOUT_SECONDS', '180')) * 1000;
 const TTL_MS = Number(env('JOB_TTL_MINUTES', '60')) * 60_000;
 const WORK = env('WORK_DIR', path.join(os.tmpdir(), 'ascent-runner'))!;
+const STATE_FILE = env('STATE_FILE', path.join(WORK, 'jobs.json'))!;
 const MAX_FILES = 3000;
 
 type Status = 'queued' | 'installing' | 'building' | 'running' | 'ready' | 'done' | 'failed';
@@ -32,10 +34,17 @@ interface Job {
 const jobs = new Map<string, Job>();
 const queue: Job[] = [];
 let active = 0;
+let persistChain = Promise.resolve();
+
+const persist = () => {
+  const snapshot = { jobs: Object.fromEntries(jobs) as Record<string, DurableJob>, queue: queue.map((j) => j.id) };
+  persistChain = persistChain.then(() => saveSnapshot(STATE_FILE, snapshot)).catch((e) => console.error('runner state persistence failed', e));
+};
 
 const log = (j: Job, line: string) => {
   for (const l of line.split('\n')) if (l.trim()) j.logs.push(l.slice(0, 500));
   if (j.logs.length > 500) j.logs.splice(0, j.logs.length - 500);
+  persist();
 };
 
 /** One container per step: no network unless asked, no capabilities, read-only root, resource-limited. */
@@ -74,10 +83,12 @@ async function runJob(j: Job) {
     if (j.type === 'build') {
       if (await exists(path.join(j.dir, 'package.json'))) {
         j.status = 'installing';
+        persist();
         // Network is needed only here, and install scripts are disabled.
         let code = await dockerRun(j, 'install', { network: true }, ['npm', 'install', '--ignore-scripts', '--no-audit', '--no-fund']);
         if (code) throw new Error('Dependency install failed');
         j.status = 'building';
+        persist();
         await chmodAll(j.dir);
         code = await dockerRun(j, 'build', { network: false }, ['npm', 'run', 'build']);
         if (code) throw new Error('Build failed');
@@ -92,8 +103,10 @@ async function runJob(j: Job) {
         throw new Error('Project has neither package.json nor index.html');
       }
       j.status = 'ready';
+      persist();
     } else if (j.type === 'install') {
       j.status = 'installing';
+      persist();
       const before = await readFile(path.join(j.dir, 'package.json'), 'utf8').catch(() => null);
       if (before === null) throw new Error('Project has no package.json');
       const code = await dockerRun(j, 'install', { network: true }, ['npm', 'install', '--ignore-scripts', '--no-audit', '--no-fund', j.pkg!]);
@@ -103,9 +116,11 @@ async function runJob(j: Job) {
         const after = await readFile(path.join(j.dir, f), 'utf8').catch(() => null);
         if (after !== null && (f !== 'package.json' || after !== before)) j.changedFiles[f] = after;
       }
+      persist();
       j.status = 'done';
     } else {
       j.status = 'running';
+      persist();
       const code = await dockerRun(j, 'cmd', { network: false }, ['sh', '-c', j.command!]); // runs INSIDE the container
       if (code) throw new Error(`Command exited with code ${code}`);
       j.status = 'done';
@@ -113,8 +128,10 @@ async function runJob(j: Job) {
   } catch (e: any) {
     j.status = 'failed';
     j.error = e?.message ?? 'Job failed';
+    persist();
   } finally {
     active--;
+    persist();
     pump();
   }
 }
@@ -159,6 +176,7 @@ api.post('/jobs', async (req, res) => {
   const job: Job = { id, projectId: b.projectId, type: b.type, status: 'queued', logs: [], createdAt: Date.now(), dir, command: b.command, pkg: b.package };
   jobs.set(id, job);
   queue.push(job);
+  persist();
   pump();
   res.status(202).json({ jobId: id, status: job.status });
 });
@@ -235,8 +253,18 @@ setInterval(() => {
     if (Date.now() - j.createdAt > TTL_MS && !['queued', 'installing', 'building', 'running'].includes(j.status)) {
       jobs.delete(id);
       void rm(j.dir, { recursive: true, force: true });
+      persist();
     }
   }
 }, 60_000).unref();
 
-mkdir(WORK, { recursive: true }).then(() => app.listen(PORT, () => console.log(`Ascent runner on :${PORT}`)));
+async function start() {
+  await mkdir(WORK, { recursive: true });
+  const restored = await loadSnapshot(STATE_FILE);
+  for (const job of Object.values(restored.jobs)) jobs.set(job.id, job as Job);
+  for (const id of restored.queue) { const job = jobs.get(id); if (job) queue.push(job); }
+  persist();
+  pump();
+  app.listen(PORT, () => console.log(`Ascent runner on :${PORT}`));
+}
+void start();

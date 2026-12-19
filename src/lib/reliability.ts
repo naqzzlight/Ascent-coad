@@ -25,3 +25,12 @@ export function retryAllowed(attempt: number, maxAttempts = MAX_BUILD_ATTEMPTS) 
 export function redactError(message: unknown, max = 1000) {
   return String(message ?? 'Unknown error').replace(/[\r\n\t]+/g, ' ').slice(0, max);
 }
+
+export function approvalNeedsRecovery(status: string, executionStatus: string) {
+  return status === 'approved' && ['none', 'running', 'finalizing', 'recoverable'].includes(executionStatus);
+}
+
+export function validateAtomicBatch(paths: string[]) {
+  if (new Set(paths).size !== paths.length) throw new Error('Duplicate file paths in atomic write');
+  return paths.length > 0;
+}

@@ -11,7 +11,7 @@ import { runnerConfigured } from '../services/runner';
 export const approvalsRouter = Router();
 approvalsRouter.use(requireUser);
 
-const COLS = 'id, project_id, connector_id, platform, operation, payload, affected_paths, risk, risk_reason, summary, status, execution_status, execution_result, created_at, decided_at';
+const COLS = 'id, project_id, connector_id, platform, operation, payload, affected_paths, risk, risk_reason, summary, status, execution_status, execution_result, execution_attempts, execution_started_at, execution_finished_at, execution_last_error, created_at, decided_at';
 // Lists omit the (possibly large) proposed file body; the detail endpoint returns it as a diff.
 const slim = (a: any) => (a.operation === 'write_file' ? { ...a, payload: { ...a.payload, content: undefined } } : a);
 
@@ -34,7 +34,12 @@ approvalsRouter.get('/:id', asyncHandler(async (req, res) => {
   let diff: string | null = null;
   if (data!.operation === 'write_file') {
     let before = '';
-    try { before = await readFile(data!.project_id, data!.payload.path); } catch { /* new file */ }
+    try {
+      before = await readFile(data!.project_id, data!.payload.path);
+    } catch (e: any) {
+      if (!(e?.status === 404 && e?.code === 'not_found')) throw e;
+      // A confirmed missing file is a new-file diff. Storage/database errors must surface.
+    }
     diff = createTwoFilesPatch(`a/${data!.payload.path}`, `b/${data!.payload.path}`, before, data!.payload.content ?? '', '', '', { context: 3 });
   }
   res.json({ ...slim(data), diff });

@@ -13,7 +13,7 @@ The frontend never talks to Supabase or Blomp directly, and no secret leaves thi
 3. Fill `.env` (see `.env.example`). The server exits with a clear message if a required value is missing.
 4. `npm install && npm run dev` (local) or deploy with `render.yaml`.
 5. Already ran the first schema? Run `supabase/migrations/002_oauth_builds.sql` instead of re-running schema.sql.
-6. Run `supabase/migrations/003_reliability_security.sql` after migration 002. The dependency health endpoint verifies it.
+6. Run `supabase/migrations/003_reliability_security.sql` after migration 002, then `supabase/migrations/004_durable_execution.sql`. The dependency health endpoint verifies migration 003; migration 004 adds durable approval execution.
 7. Optional: deploy `runner/` (see `docs/RUNNER.md`) for previews, builds, commands and installs.
 8. `npm test` runs API unit/integration smoke tests plus runner security tests.
 
@@ -46,7 +46,7 @@ with the UI) must be behind login, call the two consent endpoints, then send the
 
 ## What is real vs. not yet
 Written (needs your credentials/hosts to run): Supabase auth, projects, Blomp storage (content-addressed blobs), versions/diff/restore,
-project backups, file-level rollback, quotas, approvals with execute-on-approve, scoped revocable connector tokens, OAuth 2.1 + PKCE server,
+project backups, file-level rollback, quotas, crash-recoverable approvals with idempotency, scoped revocable connector tokens, OAuth 2.1 + PKCE server,
 MCP server, append-only audit trail, build tracking with bounded automatic retries, live preview error ingestion, dependency health checks,
 and an isolated Docker runner.
 
@@ -64,6 +64,7 @@ Known limits:
 - Install scripts are disabled in the runner, so some native packages will not install.
 - Quotas use migration-003 defaults until a row in `user_quotas` is provisioned for a user; provision explicit rows for paid plans.
 - Backups snapshot the content-addressed manifest and are reliable while referenced storage blobs are retained.
+- Approval and runner recovery state requires migration 004; the runner persists its journal at `STATE_FILE` (default: `$WORK_DIR/jobs.json`).
 
 ## Security notes
 - Service-role and Blomp keys exist only in server env. RLS is on with no policies as a second wall.

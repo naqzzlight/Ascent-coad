@@ -14,6 +14,7 @@ import { oauthRouter, wellKnownRouter } from './routes/oauth';
 import { projectsRouter } from './routes/projects';
 import { v1Router } from './routes/v1';
 import { checkDependencies } from './services/health';
+import { recoverApprovedApprovals } from './services/approvals';
 
 export const app = express();
 app.set('trust proxy', 1); // Render sits behind a proxy
@@ -62,5 +63,8 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
 });
 
 if (require.main === module) {
+  const recovery = setInterval(() => { void recoverApprovedApprovals().catch((e) => console.error('approval recovery failed', e)); }, 30_000);
+  recovery.unref();
+  void recoverApprovedApprovals().catch((e) => console.error('initial approval recovery failed', e));
   app.listen(config.PORT, () => console.log(`Ascent backend listening on :${config.PORT}`));
 }

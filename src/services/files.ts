@@ -5,7 +5,7 @@ import { config } from '../config';
 import { s3, supabaseAdmin } from '../lib/clients';
 import { HttpError } from '../lib/errors';
 import { MAX_PROJECT_FILES, checkContent, safePath } from '../lib/paths';
-import { DEFAULT_QUOTA, assertQuota } from '../lib/reliability';
+import { DEFAULT_QUOTA, assertQuota, validateAtomicBatch } from '../lib/reliability';
 import type { Actor } from './activity';
 
 export interface FileRow { path: string; sha256: string; size_bytes: number; updated_at: string }
@@ -48,7 +48,7 @@ export async function readFile(projectId: string, path: string): Promise<string>
   const { data, error } = await supabaseAdmin
     .from('project_files').select('sha256').eq('project_id', projectId).eq('path', p).maybeSingle();
   if (error) throw new HttpError(500, 'Could not read file');
-  if (!data) throw new HttpError(404, 'File not found');
+  if (!data) throw new HttpError(404, 'File not found', 'not_found');
   return getBlob(projectId, data.sha256);
 }
 
@@ -87,6 +87,44 @@ export async function writeFile(projectId: string, path: string, content: string
   if (error) throw new HttpError(500, 'Could not save file');
   await supabaseAdmin.from('projects').update({ updated_at: new Date().toISOString() }).eq('id', projectId);
   return { path: p, sha256: sha, created: !existing };
+}
+
+/**
+ * Applies several file updates as one recoverable unit. Blobs are immutable, so
+ * storage writes happen first; the project index is updated in one upsert and
+ * restored to its previous affected rows if the index operation fails.
+ */
+export async function writeFilesAtomic(projectId: string, entries: Record<string, string>) {
+  const normalized = Object.entries(entries).map(([path, content]) => ({ path: safePath(path), content: checkContent(content) }));
+  if (!normalized.length) return [];
+  try { validateAtomicBatch(normalized.map((x) => x.path)); } catch { throw new HttpError(400, 'Duplicate file paths in atomic write'); }
+  const paths = normalized.map((x) => x.path);
+  const { data: before, error: readError } = await supabaseAdmin.from('project_files').select('project_id, path, sha256, size_bytes, updated_at').eq('project_id', projectId).in('path', paths);
+  if (readError) throw new HttpError(500, 'Could not prepare atomic write');
+  const { data: project } = await supabaseAdmin.from('projects').select('owner_id').eq('id', projectId).maybeSingle();
+  const { data: quota } = project ? await supabaseAdmin.from('user_quotas').select('storage_bytes, max_files_per_project').eq('owner_id', project.owner_id).maybeSingle() : { data: null };
+  const oldAffected = new Map((before ?? []).map((f: any) => [f.path, Number(f.size_bytes)]));
+  const { count: fileCount } = await supabaseAdmin.from('project_files').select('path', { count: 'exact', head: true }).eq('project_id', projectId);
+  const newFileCount = paths.filter((p) => !oldAffected.has(p)).length;
+  const maxFiles = Number(quota?.max_files_per_project ?? MAX_PROJECT_FILES);
+  if ((fileCount ?? 0) + newFileCount > maxFiles) throw new HttpError(413, 'Project file quota exceeded', 'file_quota_exceeded');
+  const { data: usage } = await supabaseAdmin.from('project_files').select('size_bytes').eq('project_id', projectId);
+  const usedWithoutAffected = (usage ?? []).reduce((n: number, f: any) => n + Number(f.size_bytes ?? 0), 0) - [...oldAffected.values()].reduce((n, x) => n + x, 0);
+  const incomingBytes = normalized.reduce((n, x) => n + Buffer.byteLength(x.content, 'utf8'), 0);
+  try { assertQuota(Math.max(0, usedWithoutAffected), incomingBytes, Number(quota?.storage_bytes ?? DEFAULT_QUOTA.storageBytes)); }
+  catch (e: any) { if (e?.code === 'storage_quota_exceeded') throw new HttpError(413, 'Storage quota exceeded', e.code); throw e; }
+  const blobs: Record<string, string> = {};
+  for (const item of normalized) blobs[item.path] = await putBlob(projectId, item.content);
+  const rows = normalized.map((item) => ({ project_id: projectId, path: item.path, sha256: blobs[item.path], size_bytes: Buffer.byteLength(item.content, 'utf8'), updated_at: new Date().toISOString() }));
+  const { error } = await supabaseAdmin.from('project_files').upsert(rows);
+  if (!error) {
+    await supabaseAdmin.from('projects').update({ updated_at: new Date().toISOString() }).eq('id', projectId);
+    return rows;
+  }
+  // Recover the affected index rows. Blobs are content-addressed and harmless if orphaned.
+  await supabaseAdmin.from('project_files').delete().eq('project_id', projectId).in('path', paths);
+  if (before?.length) await supabaseAdmin.from('project_files').upsert(before);
+  throw new HttpError(500, 'Atomic file write failed; previous files were restored');
 }
 
 export async function deleteFile(projectId: string, path: string) {

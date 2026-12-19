@@ -4,7 +4,6 @@ create table if not exists public.schema_migrations (
   version text primary key,
   applied_at timestamptz not null default now()
 );
-insert into public.schema_migrations(version) values ('003_reliability_security') on conflict do nothing;
 
 create table if not exists public.user_quotas (
   owner_id uuid primary key references auth.users(id) on delete cascade,
@@ -86,3 +85,6 @@ create index if not exists audit_logs_owner_idx on public.audit_logs(owner_id, c
 create index if not exists audit_logs_project_idx on public.audit_logs(project_id, created_at desc);
 alter table public.audit_logs enable row level security;
 revoke all on public.audit_logs from anon, authenticated;
+
+-- Record success only after every preceding statement has completed.
+insert into public.schema_migrations(version) values ('003_reliability_security') on conflict do nothing;
