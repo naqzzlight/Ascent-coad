@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            runner/package-lock.json
+
+      - name: Install backend dependencies
+        run: npm ci
+
+      - name: Install runner dependencies
+        run: npm ci
+        working-directory: runner
+
+      - name: Backend build
+        run: npm run build
+
+      - name: Backend typecheck
+        run: npm run typecheck
+
+      - name: Backend and runner tests
+        run: npm test
+
+      - name: Runner build
+        run: npm run build
+        working-directory: runner
+
+      - name: Dependency audit
+        run: npm audit --audit-level=high

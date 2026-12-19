@@ -57,3 +57,13 @@ test('concurrent duplicate HTTP submissions share one durable runner job', async
   assert.ok(json.filter((x) => x.existing === true).length >= 1);
   assert.ok(responses.every((r) => r.status === 200 || r.status === 202));
 });
+
+test('concurrent preparation failure settles reservation without hanging or unhandled rejection', async () => {
+  const body = { type: 'build', projectId: 'project-failure', executionKey: 'approval:invalid-path', files: { '../escape.html': '<p>blocked</p>' } };
+  const responses = await Promise.all(Array.from({ length: 4 }, () => signedRequest(body)));
+  const json = await Promise.all(responses.map((r) => r.json()));
+  assert.equal(responses[0].status, 400);
+  assert.ok(responses.slice(1).every((r) => r.status === 503));
+  assert.ok(json.every((x) => typeof x.error === 'string'));
+  assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200);
+});

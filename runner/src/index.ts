@@ -151,6 +151,9 @@ function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason?: unknown) => void;
   const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  // Keep the original promise rejectable for waiting duplicate requests, while
+  // preventing a zero-waiter rejection from becoming an unhandled rejection.
+  void promise.catch(() => undefined);
   return { promise, resolve, reject };
 }
 
