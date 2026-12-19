@@ -5,11 +5,11 @@ The frontend never talks to Supabase or Blomp directly, and no secret leaves thi
 
 ## Setup
 1. Supabase: create a project, run `supabase/schema.sql` in the SQL editor.
-2. Supabase -> Authentication -> Email templates: use token-hash links so the frontend can pass the
-   token to this API:
-   - Confirm signup: `{{ .SiteURL }}/verify-email?token_hash={{ .TokenHash }}`
-   - Reset password: `{{ .SiteURL }}/reset-password?token_hash={{ .TokenHash }}`
-   Set Site URL to your frontend origin.
+2. Supabase -> Authentication -> Email templates: Supabase sends the emails through its configured custom SMTP.
+   Auth uses **6-digit codes**, so each template must print `{{ .Token }}` (not a link), e.g. `Your code is {{ .Token }}`:
+   Confirm signup, Reset password, and Change email address.
+   Passwords need at least 5 characters: also set Authentication -> Providers -> Email -> Minimum password length to 5 (if the dashboard allows it),
+   and set OTP length to 6. Legacy link templates (`?token_hash={{ .TokenHash }}`) still work with `/auth/verify-email {tokenHash}`.
 3. Fill `.env` (see `.env.example`). The server exits with a clear message if a required value is missing.
 4. `npm install && npm run dev` (local) or deploy with `render.yaml`.
 5. Already ran the first schema? Run `supabase/migrations/002_oauth_builds.sql` instead of re-running schema.sql.
@@ -20,7 +20,7 @@ The frontend never talks to Supabase or Blomp directly, and no secret leaves thi
 ## API (all JSON; user routes need `Authorization: Bearer <accessToken>`)
 | Area | Endpoints |
 |---|---|
-| Auth | POST /auth/signup, /login, /refresh, /logout, /verify-email {tokenHash}, /resend-verification, /forgot-password, /reset-password {tokenHash,newPassword}; GET /auth/me |
+| Auth | POST /auth/signup {email,password>=5}, /login, /refresh, /logout, /verify-email {email,otp(6 digits)} (or legacy {tokenHash}), /resend-verification, /forgot-password, /reset-password {email,otp,newPassword} (or legacy {tokenHash,newPassword}), /change-email {newEmail}, /verify-email-change {newEmail,otp}; GET /auth/me |
 | Dashboard | GET /dashboard |
 | Projects | GET/POST /projects; GET/PATCH/DELETE /projects/:id; GET /projects/:id/stats |
 | Files | GET /projects/:id/files; GET/PUT/DELETE /projects/:id/files/content?path=; POST .../files/rename; GET /projects/:id/search?q= |
@@ -50,7 +50,7 @@ project backups, file-level rollback, quotas, crash-recoverable approvals with i
 MCP server, append-only audit trail, build tracking with bounded automatic retries, live preview error ingestion, dependency health checks,
 and an isolated Docker runner.
 
-Tested here: 9 API unit/integration smoke tests plus 4 runner security tests; all pass locally.
+Tested here: 24 API tests (including password-length, 6-digit OTP and Supabase verification-type checks against a fake Supabase Auth server) plus 11 runner tests; all pass locally (one runner test, `concurrent preparation failure settles reservation...`, is intermittently flaky). No real email delivery was tested.
 
 NOT tested here: real Supabase/Blomp/Docker infrastructure, provider connector handshakes, and production load/failover behavior.
 `/connectors/platforms` reports `implemented_untested` for
