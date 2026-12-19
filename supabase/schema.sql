@@ -110,7 +110,7 @@ create table if not exists public.builds (
   runner_job_id text not null,
   execution_key text unique,
   version_number integer,
-  status text not null default 'queued' check (status in ('queued','installing','building','ready','failed')),
+  status text not null default 'queued' check (status in ('queued','installing','building','ready','failed','reconciliation_required')),
   preview_url text,
   error text,
   logs jsonb not null default '[]',

@@ -109,6 +109,11 @@ export async function refreshExecution(ownerId: string, approvalId: string) {
     return data ?? ap;
   }
   const j = await runnerRequest<{ status: string; logs?: string[]; error?: string; changedFiles?: Record<string, string> }>('GET', `/jobs/${encodeURIComponent(jobId)}?projectId=${ap.project_id}`);
+  if (j.status === 'reconciliation_required') {
+    const { data } = await supabaseAdmin.from('approvals').update({ execution_status: 'reconciliation_required', execution_finished_at: new Date().toISOString(), execution_last_error: j.error ?? 'Runner requires reconciliation', execution_result: { jobId, logs: (j.logs ?? []).slice(-100), runnerStatus: j.status, reconciliationRequired: true } })
+      .eq('id', ap.id).in('execution_status', ['running', 'recoverable', 'finalizing']).select('*').maybeSingle();
+    return data ?? ap;
+  }
   if (!['done', 'failed'].includes(j.status)) {
     const { data } = await supabaseAdmin.from('approvals').update({ execution_result: { jobId, logs: (j.logs ?? []).slice(-100), runnerStatus: j.status } }).eq('id', ap.id).in('execution_status', ['running', 'recoverable']).select('*').maybeSingle();
     return data ?? ap;

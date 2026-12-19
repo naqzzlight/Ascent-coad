@@ -23,6 +23,8 @@ test('approved operations left by a crash are recoverable, including finalizatio
   const m5 = fs.readFileSync(path.join(__dirname, '../supabase/migrations/005_execution_reconciliation.sql'), 'utf8');
   assert.match(m5, /reconciliation_required/);
   assert.match(m5, /approvals_execution_key_idx/);
+  const m6 = fs.readFileSync(path.join(__dirname, '../supabase/migrations/006_build_reconciliation.sql'), 'utf8');
+  assert.match(m6, /reconciliation_required/);
 });
 
 test('duplicate approval payloads produce the same idempotency key despite object order', () => {

@@ -35,4 +35,6 @@ Without it, those endpoints return `not_configured`.
 
 ## Persistent storage acceptance checks
 
+Apply Supabase migration `006_build_reconciliation.sql` after `005_execution_reconciliation.sql`; it permits the explicit `reconciliation_required` build state. Build retries use attempt-specific runner keys while retaining one logical database build identity.
+
 Before production traffic, verify the mounted disk survives a process/container restart: create a sentinel file under `PERSISTENCE_ROOT`, restart the runner, and confirm it remains. Also verify the runner can create and atomically replace `STATE_FILE`; a failed journal write must return HTTP 503 for new jobs. These checks cannot be performed by this repository's unit tests without the real Docker host and mounted disk.

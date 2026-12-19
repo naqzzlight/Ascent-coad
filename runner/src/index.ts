@@ -78,7 +78,11 @@ function dockerRun(j: Job, step: string, opts: { network: boolean }, cmd: string
 }
 
 const exists = (p: string) => stat(p).then(() => true, () => false);
-const chmodAll = (dir: string) => new Promise<void>((r) => spawn('chmod', ['-R', 'a+rwX', dir]).on('close', () => r()).on('error', () => r()));
+const chmodAll = (dir: string) => new Promise<void>((resolve, reject) => {
+  const p = spawn('chmod', ['-R', 'a+rwX', dir]);
+  p.on('close', (code) => code === 0 ? resolve() : reject(new Error(`Could not prepare job directory (chmod exited ${code ?? 1})`)));
+  p.on('error', reject);
+});
 
 async function runJob(j: Job) {
   try {
@@ -187,15 +191,23 @@ api.post('/jobs', async (req, res) => {
   const reservation = reservationKey ? deferred<Job>() : undefined;
   if (reservationKey && reservation) executionReservations.set(reservationKey, reservation.promise);
   const dir = path.join(WORK, id);
-  await mkdir(dir, { recursive: true });
-  for (const [rel, content] of entries) {
-    const safe = safeRelPath(rel);
-    if (!safe || typeof content !== 'string') { await rm(dir, { recursive: true, force: true }); return res.status(400).json({ error: `Invalid file: ${rel}` }); }
-    const full = path.join(dir, safe);
-    await mkdir(path.dirname(full), { recursive: true });
-    await writeFile(full, content);
+  try {
+    await mkdir(dir, { recursive: true });
+    for (const [rel, content] of entries) {
+      const safe = safeRelPath(rel);
+      if (!safe || typeof content !== 'string') throw Object.assign(new Error(`Invalid file: ${rel}`), { statusCode: 400 });
+      const full = path.join(dir, safe);
+      await mkdir(path.dirname(full), { recursive: true });
+      await writeFile(full, content);
+    }
+    await chmodAll(dir);
+  } catch (e: any) {
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    reservation?.reject(e);
+    if (reservationKey) executionReservations.delete(reservationKey);
+    const status = e?.statusCode === 400 ? 400 : 503;
+    return res.status(status).json({ error: e?.statusCode === 400 ? e.message : 'Runner could not prepare job files' });
   }
-  await chmodAll(dir);
   const job: Job = { id, projectId: b.projectId, type: b.type, status: 'queued', logs: [], createdAt: Date.now(), dir, command: b.command, pkg: b.package, executionKey };
   jobs.set(id, job);
   queue.push(job);
