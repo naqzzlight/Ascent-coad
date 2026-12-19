@@ -20,6 +20,10 @@ const schema = z.object({
 
 // Treat empty strings as "not set" so blank optional vars in Render don't fail validation.
 const env = Object.fromEntries(Object.entries(process.env).filter(([, v]) => v !== ''));
+// Keep deployments that used the earlier Render variable name working without exposing or copying the secret.
+if (!env.SUPABASE_SERVICE_ROLE_KEY && env.SUPABASE_SERVICE_ROLE) {
+  env.SUPABASE_SERVICE_ROLE_KEY = env.SUPABASE_SERVICE_ROLE;
+}
 const parsed = schema.safeParse(env);
 if (!parsed.success) {
   const missing = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('\n  ');
