@@ -1,0 +1,6 @@
+# Image every job runs in. Build once on the runner host:  docker build -f Dockerfile.sandbox -t ascent-sandbox:latest .
+FROM node:20-slim
+# Unprivileged user; jobs run as 1000:1000 with all capabilities dropped and a read-only root filesystem.
+RUN mkdir -p /work && chown 1000:1000 /work
+USER 1000:1000
+WORKDIR /work

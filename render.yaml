@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: ascent-backend
+    runtime: node
+    plan: starter
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - { key: NODE_ENV, value: production }
+      - { key: FRONTEND_ORIGIN, sync: false }
+      - { key: PUBLIC_API_URL, sync: false }
+      - { key: SUPABASE_URL, sync: false }
+      - { key: SUPABASE_ANON_KEY, sync: false }
+      - { key: SUPABASE_SERVICE_ROLE_KEY, sync: false }
+      - { key: BLOMP_S3_ENDPOINT, sync: false }
+      - { key: BLOMP_S3_REGION, sync: false }
+      - { key: BLOMP_S3_BUCKET, sync: false }
+      - { key: BLOMP_S3_ACCESS_KEY_ID, sync: false }
+      - { key: BLOMP_S3_SECRET_ACCESS_KEY, sync: false }
+      - { key: PREVIEW_RUNNER_URL, sync: false }
+      - { key: PREVIEW_RUNNER_SECRET, sync: false }
