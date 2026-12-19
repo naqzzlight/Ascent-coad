@@ -12,8 +12,10 @@ import { dashboardRouter } from './routes/dashboard';
 import { mcpRouter } from './routes/mcp';
 import { oauthRouter, wellKnownRouter } from './routes/oauth';
 import { projectsRouter } from './routes/projects';
+import { v1Router } from './routes/v1';
+import { checkDependencies } from './services/health';
 
-const app = express();
+export const app = express();
 app.set('trust proxy', 1); // Render sits behind a proxy
 app.disable('x-powered-by');
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
@@ -23,7 +25,7 @@ const browserCors = cors({ origin: config.FRONTEND_ORIGIN, credentials: false, m
 const openCors = cors({ origin: '*', maxAge: 600 });
 app.use((req, res, next) => {
   const p = req.path;
-  if (p.startsWith('/mcp') || p === '/oauth/authorize') return next(); // server-to-server / browser redirect
+  if (p.startsWith('/mcp') || p.startsWith('/api/v1/mcp') || p === '/oauth/authorize') return next(); // server-to-server / browser redirect
   if (p.startsWith('/.well-known') || p === '/oauth/token' || p === '/oauth/register') return openCors(req, res, next);
   return browserCors(req, res, next);
 });
@@ -32,7 +34,9 @@ app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: false, limit: '10kb' }));
 app.use(rateLimit({ windowMs: 60_000, limit: 300, standardHeaders: true, legacyHeaders: false }));
 
-app.get('/health', (_req, res) => res.json({ ok: true }));
+app.use((_req, res, next) => { res.set('API-Version', '1'); next(); });
+app.get('/health', (_req, res) => res.json({ ok: true, version: '1', service: 'ascent-backend' }));
+app.get('/health/dependencies', async (req, res, next) => { try { res.json(await checkDependencies()); } catch (e) { next(e); } });
 
 app.use('/auth', rateLimit({ windowMs: 15 * 60_000, limit: 30, standardHeaders: true, legacyHeaders: false }), authRouter);
 app.use('/dashboard', dashboardRouter);
@@ -42,6 +46,8 @@ app.use('/approvals', approvalsRouter);
 app.use('/.well-known', wellKnownRouter);
 app.use('/oauth', rateLimit({ windowMs: 60_000, limit: 60, standardHeaders: true, legacyHeaders: false }), oauthRouter);
 app.use('/mcp', rateLimit({ windowMs: 60_000, limit: 120 }), mcpRouter);
+// Versioned aliases are additive; the original paths remain backward compatible.
+app.use('/api/v1', v1Router);
 
 app.use((_req, res) => res.status(404).json({ error: 'Not found' }));
 
@@ -55,4 +61,6 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   res.status(500).json({ error: 'Internal server error' });
 });
 
-app.listen(config.PORT, () => console.log(`Ascent backend listening on :${config.PORT}`));
+if (require.main === module) {
+  app.listen(config.PORT, () => console.log(`Ascent backend listening on :${config.PORT}`));
+}

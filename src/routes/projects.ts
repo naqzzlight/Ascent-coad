@@ -8,8 +8,9 @@ import { requireUser } from '../middleware/auth';
 import { logActivity } from '../services/activity';
 import {
   collectContents, commit, deleteFile, diffVersions, fileHistory, listFiles, listVersions,
-  readFile, renameFile, restoreVersion, searchFiles, writeFile,
+  readFile, renameFile, restoreFile, restoreVersion, searchFiles, writeFile,
 } from '../services/files';
+import { createBackup, listBackups, restoreBackup } from '../services/backups';
 import { getOwnedProject } from '../services/projects';
 import { startBuild, latestBuild, listBuilds } from '../services/builds';
 import { runnerConfigured } from '../services/runner';
@@ -32,6 +33,9 @@ projectsRouter.get('/', asyncHandler(async (req, res) => {
 
 projectsRouter.post('/', asyncHandler(async (req, res) => {
   const b = z.object({ name: z.string().trim().min(1).max(80), description: z.string().max(500).default('') }).parse(req.body);
+  const { data: quota } = await supabaseAdmin.from('user_quotas').select('max_projects').eq('owner_id', req.user!.id).maybeSingle();
+  const { count } = await supabaseAdmin.from('projects').select('id', { count: 'exact', head: true }).eq('owner_id', req.user!.id).is('deleted_at', null);
+  if ((count ?? 0) >= Number(quota?.max_projects ?? 50)) throw new HttpError(409, 'Project quota exceeded', 'project_quota_exceeded');
   const { data, error } = await supabaseAdmin.from('projects').insert({ owner_id: req.user!.id, ...b }).select('*').single();
   if (error) throw new HttpError(500, 'Could not create project');
   await logActivity(req.user!.id, data.id, you, 'project.created', { name: b.name });
@@ -118,8 +122,39 @@ projectsRouter.get('/:id/versions/:n/diff', asyncHandler(async (req, res) => {
 
 projectsRouter.post('/:id/versions/:n/restore', asyncHandler(async (req, res) => {
   await getOwnedProject(req.user!.id, req.params.id);
+  await createBackup(req.user!.id, req.params.id, `before-restore-v${req.params.n}`);
   const v = await restoreVersion(req.params.id, int(req.params.n), you);
   await logActivity(req.user!.id, req.params.id, you, 'version.restored', { from: int(req.params.n), newVersion: v.number });
+  res.json({ version: v.number });
+}));
+
+projectsRouter.post('/:id/files/rollback', asyncHandler(async (req, res) => {
+  await getOwnedProject(req.user!.id, req.params.id);
+  const b = z.object({ path: z.string(), version: z.coerce.number().int().nonnegative() }).parse(req.body);
+  await createBackup(req.user!.id, req.params.id, `before-file-rollback-${b.path}`);
+  const v = await restoreFile(req.params.id, b.path, b.version, you);
+  await logActivity(req.user!.id, req.params.id, you, 'file.rolled_back', { path: b.path, from: b.version, newVersion: v.number });
+  res.json({ path: b.path, version: v.number });
+}));
+
+projectsRouter.get('/:id/backups', asyncHandler(async (req, res) => {
+  await getOwnedProject(req.user!.id, req.params.id);
+  res.json(await listBackups(req.user!.id, req.params.id));
+}));
+
+projectsRouter.post('/:id/backups', asyncHandler(async (req, res) => {
+  await getOwnedProject(req.user!.id, req.params.id);
+  const reason = z.object({ reason: z.string().trim().max(80).optional() }).parse(req.body ?? {}).reason ?? 'manual';
+  const backup = await createBackup(req.user!.id, req.params.id, reason);
+  await logActivity(req.user!.id, req.params.id, you, 'backup.created', { backupId: backup.id, reason });
+  res.status(201).json(backup);
+}));
+
+projectsRouter.post('/:id/backups/:backupId/restore', asyncHandler(async (req, res) => {
+  await getOwnedProject(req.user!.id, req.params.id);
+  await createBackup(req.user!.id, req.params.id, 'before-backup-restore');
+  const v = await restoreBackup(req.user!.id, req.params.id, req.params.backupId, you);
+  await logActivity(req.user!.id, req.params.id, you, 'backup.restored', { backupId: req.params.backupId, newVersion: v.number });
   res.json({ version: v.number });
 }));
 
@@ -188,4 +223,21 @@ projectsRouter.get('/:id/preview', asyncHandler(async (req, res) => {
 projectsRouter.get('/:id/preview/builds', asyncHandler(async (req, res) => {
   await getOwnedProject(req.user!.id, req.params.id);
   res.json(await listBuilds(req.params.id));
+}));
+
+projectsRouter.get('/:id/preview/errors', asyncHandler(async (req, res) => {
+  await getOwnedProject(req.user!.id, req.params.id);
+  const { data, error } = await supabaseAdmin.from('preview_errors').select('*')
+    .eq('owner_id', req.user!.id).eq('project_id', req.params.id).order('created_at', { ascending: false }).limit(200);
+  if (error) throw new HttpError(500, 'Could not list preview errors');
+  res.json(data ?? []);
+}));
+
+projectsRouter.post('/:id/preview/errors', asyncHandler(async (req, res) => {
+  await getOwnedProject(req.user!.id, req.params.id);
+  const b = z.object({ buildId: z.string().uuid().optional(), type: z.string().trim().max(40).default('runtime'), message: z.string().trim().min(1).max(1000), file: z.string().max(300).optional(), line: z.number().int().positive().optional(), column: z.number().int().positive().optional(), detail: z.record(z.string(), z.unknown()).default({}) }).parse(req.body);
+  const { data, error } = await supabaseAdmin.from('preview_errors').insert({ owner_id: req.user!.id, project_id: req.params.id, build_id: b.buildId ?? null, error_type: b.type, message: b.message, file: b.file ?? null, line: b.line ?? null, column_number: b.column ?? null, detail: b.detail }).select('*').single();
+  if (error) throw new HttpError(500, 'Could not record preview error');
+  await logActivity(req.user!.id, req.params.id, you, 'preview.error_reported', { errorId: data.id, type: b.type });
+  res.status(201).json(data);
 }));

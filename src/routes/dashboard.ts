@@ -30,3 +30,12 @@ dashboardRouter.get('/', requireUser, asyncHandler(async (req, res) => {
     storageBytes: (files.data ?? []).reduce((n: number, f: any) => n + f.size_bytes, 0),
   });
 }));
+
+dashboardRouter.get('/audit', requireUser, asyncHandler(async (req, res) => {
+  const limit = Math.min(Math.max(Number(req.query.limit) || 100, 1), 500);
+  const { data, error } = await supabaseAdmin.from('audit_logs')
+    .select('id, project_id, connector_id, actor_type, actor_label, action, detail, created_at')
+    .eq('owner_id', req.user!.id).order('created_at', { ascending: false }).limit(limit);
+  if (error) throw new HttpError(500, 'Could not read audit log');
+  res.json(data ?? []);
+}));

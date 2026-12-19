@@ -5,6 +5,7 @@ import { config } from '../config';
 import { s3, supabaseAdmin } from '../lib/clients';
 import { HttpError } from '../lib/errors';
 import { MAX_PROJECT_FILES, checkContent, safePath } from '../lib/paths';
+import { DEFAULT_QUOTA, assertQuota } from '../lib/reliability';
 import type { Actor } from './activity';
 
 export interface FileRow { path: string; sha256: string; size_bytes: number; updated_at: string }
@@ -58,11 +59,25 @@ export async function writeFile(projectId: string, path: string, content: string
   const p = safePath(path);
   checkContent(content);
   const { data: existing } = await supabaseAdmin
-    .from('project_files').select('sha256').eq('project_id', projectId).eq('path', p).maybeSingle();
+    .from('project_files').select('sha256, size_bytes').eq('project_id', projectId).eq('path', p).maybeSingle();
   if (!existing) {
     const { count } = await supabaseAdmin
       .from('project_files').select('path', { count: 'exact', head: true }).eq('project_id', projectId);
     if ((count ?? 0) >= MAX_PROJECT_FILES) throw new HttpError(413, `Project has the maximum of ${MAX_PROJECT_FILES} files`);
+  }
+  const { data: project } = await supabaseAdmin.from('projects').select('owner_id').eq('id', projectId).maybeSingle();
+  const { data: quota } = project ? await supabaseAdmin.from('user_quotas').select('storage_bytes, max_files_per_project').eq('owner_id', project.owner_id).maybeSingle() : { data: null };
+  if (!existing && quota?.max_files_per_project !== undefined) {
+    const { count } = await supabaseAdmin.from('project_files').select('path', { count: 'exact', head: true }).eq('project_id', projectId);
+    if ((count ?? 0) >= Number(quota.max_files_per_project)) throw new HttpError(413, 'Project file quota exceeded', 'file_quota_exceeded');
+  }
+  const { data: usage } = await supabaseAdmin.from('project_files').select('size_bytes').eq('project_id', projectId);
+  const usedWithoutCurrent = (usage ?? []).reduce((n: number, f: any) => n + Number(f.size_bytes ?? 0), 0) - Number(existing?.size_bytes ?? 0);
+  try {
+    assertQuota(Math.max(0, usedWithoutCurrent), Buffer.byteLength(content, 'utf8'), Number(quota?.storage_bytes ?? DEFAULT_QUOTA.storageBytes));
+  } catch (e: any) {
+    if (e?.code === 'storage_quota_exceeded') throw new HttpError(413, 'Storage quota exceeded', e.code);
+    throw e;
   }
   const sha = await putBlob(projectId, content);
   const { error } = await supabaseAdmin.from('project_files').upsert({
@@ -230,6 +245,23 @@ export async function restoreVersion(projectId: string, n: number, author: Actor
     if (error) throw new HttpError(500, 'Restore failed');
   }
   return commit(projectId, `Restore to v${n}`, author);
+}
+
+/** Restore one file from a historical version without changing unrelated files. */
+export async function restoreFile(projectId: string, path: string, n: number, author: Actor) {
+  const p = safePath(path);
+  const v = await getVersion(projectId, n);
+  const entry = v.manifest[p];
+  if (entry) {
+    const { error } = await supabaseAdmin.from('project_files').upsert({
+      project_id: projectId, path: p, sha256: entry.sha256, size_bytes: entry.size, updated_at: new Date().toISOString(),
+    });
+    if (error) throw new HttpError(500, 'File rollback failed');
+  } else {
+    const { error } = await supabaseAdmin.from('project_files').delete().eq('project_id', projectId).eq('path', p);
+    if (error) throw new HttpError(500, 'File rollback failed');
+  }
+  return commit(projectId, `Restore ${p} from v${n}`, author);
 }
 
 /** Removes the stored blob; only used if a project is permanently purged. */

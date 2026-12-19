@@ -10,4 +10,9 @@ export async function logActivity(
     actor_type: actor.type, actor_label: actor.label, action, detail,
   });
   if (error) console.error('activity log failed', error.message);
+  const { error: auditError } = await supabaseAdmin.from('audit_logs').insert({
+    owner_id: ownerId, project_id: projectId, connector_id: actor.connectorId ?? null,
+    actor_type: actor.type, actor_label: actor.label, action, detail,
+  });
+  if (auditError) console.error('audit log failed', auditError.message);
 }

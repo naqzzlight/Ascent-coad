@@ -3,15 +3,23 @@ import { HttpError } from '../lib/errors';
 import { logActivity, type Actor } from './activity';
 import { collectContents, latestVersion } from './files';
 import { runnerRequest } from './runner';
+import { DEFAULT_QUOTA, MAX_BUILD_ATTEMPTS, redactError, retryAllowed } from '../lib/reliability';
 
 const TERMINAL = new Set(['ready', 'failed']);
 
 export async function startBuild(ownerId: string, projectId: string, actor: Actor) {
+  const { data: quota } = await supabaseAdmin.from('user_quotas').select('max_concurrent_builds').eq('owner_id', ownerId).maybeSingle();
+  const { count } = await supabaseAdmin.from('builds').select('id', { count: 'exact', head: true })
+    .eq('owner_id', ownerId).in('status', ['queued', 'installing', 'building']);
+  if ((count ?? 0) >= Number(quota?.max_concurrent_builds ?? DEFAULT_QUOTA.maxConcurrentBuilds)) {
+    throw new HttpError(429, 'Build concurrency limit reached', 'build_concurrency_limit');
+  }
   const files = await collectContents(projectId);
   const v = await latestVersion(projectId);
   const job = await runnerRequest<{ jobId: string }>('POST', '/jobs', { type: 'build', projectId, files });
   const { data, error } = await supabaseAdmin.from('builds').insert({
     project_id: projectId, owner_id: ownerId, runner_job_id: job.jobId, version_number: v?.number ?? null,
+    attempt: 1, max_attempts: MAX_BUILD_ATTEMPTS,
   }).select('*').single();
   if (error) throw new HttpError(500, 'Could not record build');
   await logActivity(ownerId, projectId, actor, 'preview.build_started', { buildId: data.id });
@@ -21,12 +29,29 @@ export async function startBuild(ownerId: string, projectId: string, actor: Acto
 /** Polls the runner for progress and persists it. Safe to call repeatedly. */
 export async function refreshBuild(row: any) {
   if (TERMINAL.has(row.status)) return row;
-  const j = await runnerRequest<{ status: string; logs?: string[]; previewUrl?: string; error?: string }>(
-    'GET', `/jobs/${encodeURIComponent(row.runner_job_id)}?projectId=${row.project_id}`);
+  let j: { status: string; logs?: string[]; previewUrl?: string; error?: string };
+  try {
+    j = await runnerRequest('GET', `/jobs/${encodeURIComponent(row.runner_job_id)}?projectId=${row.project_id}`);
+  } catch (e: any) {
+    if (retryAllowed(row.attempt ?? 1, row.max_attempts ?? MAX_BUILD_ATTEMPTS)) {
+      const files = await collectContents(row.project_id);
+      const retry = await runnerRequest<{ jobId: string }>('POST', '/jobs', { type: 'build', projectId: row.project_id, files });
+      const { data } = await supabaseAdmin.from('builds').update({ runner_job_id: retry.jobId, status: 'queued', attempt: (row.attempt ?? 1) + 1, last_error: redactError(e?.message) }).eq('id', row.id).select('*').single();
+      return data ?? row;
+    }
+    const { data } = await supabaseAdmin.from('builds').update({ status: 'failed', error: redactError(e?.message), last_error: redactError(e?.message), finished_at: new Date().toISOString() }).eq('id', row.id).select('*').single();
+    return data ?? row;
+  }
   const status = ['queued', 'installing', 'building', 'ready', 'failed'].includes(j.status) ? j.status : 'building';
+  if (status === 'failed' && retryAllowed(row.attempt ?? 1, row.max_attempts ?? MAX_BUILD_ATTEMPTS)) {
+    const files = await collectContents(row.project_id);
+    const retry = await runnerRequest<{ jobId: string }>('POST', '/jobs', { type: 'build', projectId: row.project_id, files });
+    const { data } = await supabaseAdmin.from('builds').update({ runner_job_id: retry.jobId, status: 'queued', attempt: (row.attempt ?? 1) + 1, last_error: redactError(j.error) }).eq('id', row.id).select('*').single();
+    return data ?? row;
+  }
   const done = TERMINAL.has(status);
   const { data } = await supabaseAdmin.from('builds').update({
-    status, preview_url: j.previewUrl ?? null, error: j.error ?? null, logs: (j.logs ?? []).slice(-200),
+    status, preview_url: j.previewUrl ?? null, error: j.error ?? null, last_error: j.error ?? null, logs: (j.logs ?? []).slice(-200),
     finished_at: done ? new Date().toISOString() : null,
   }).eq('id', row.id).select('*').single();
   if (done) {

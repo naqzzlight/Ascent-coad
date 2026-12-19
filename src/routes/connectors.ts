@@ -7,6 +7,7 @@ import { generateConnectorToken } from '../lib/tokens';
 import { requireUser } from '../middleware/auth';
 import { logActivity } from '../services/activity';
 import { getOwnedProject } from '../services/projects';
+import { getConnectorHealth } from '../services/health';
 
 export const connectorsRouter = Router();
 connectorsRouter.use(requireUser);
@@ -103,4 +104,10 @@ connectorsRouter.get('/:id/activity', asyncHandler(async (req, res) => {
     .eq('owner_id', req.user!.id).eq('connector_id', req.params.id).order('created_at', { ascending: false }).limit(100);
   if (error) throw new HttpError(500, 'Could not read activity');
   res.json(data);
+}));
+
+connectorsRouter.get('/:id/health', asyncHandler(async (req, res) => {
+  const health = await getConnectorHealth(req.user!.id, req.params.id);
+  if (!health) throw new HttpError(404, 'Connector not found');
+  res.json(health);
 }));
