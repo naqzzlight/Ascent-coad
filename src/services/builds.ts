@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { supabaseAdmin } from '../lib/clients';
 import { HttpError } from '../lib/errors';
 import { logActivity, type Actor } from './activity';
@@ -8,6 +9,11 @@ import { DEFAULT_QUOTA, MAX_BUILD_ATTEMPTS, redactError, retryAllowed } from '..
 const TERMINAL = new Set(['ready', 'failed']);
 
 export async function startBuild(ownerId: string, projectId: string, actor: Actor, executionKey?: string) {
+  const logicalKey = executionKey ?? `build:${randomUUID()}`;
+  if (executionKey) {
+    const { data: existing } = await supabaseAdmin.from('builds').select('*').eq('execution_key', logicalKey).maybeSingle();
+    if (existing) return existing;
+  }
   const { data: quota } = await supabaseAdmin.from('user_quotas').select('max_concurrent_builds').eq('owner_id', ownerId).maybeSingle();
   const { count } = await supabaseAdmin.from('builds').select('id', { count: 'exact', head: true })
     .eq('owner_id', ownerId).in('status', ['queued', 'installing', 'building']);
@@ -16,11 +22,15 @@ export async function startBuild(ownerId: string, projectId: string, actor: Acto
   }
   const files = await collectContents(projectId);
   const v = await latestVersion(projectId);
-  const job = await runnerRequest<{ jobId: string }>('POST', '/jobs', { type: 'build', projectId, executionKey, files });
+  const job = await runnerRequest<{ jobId: string }>('POST', '/jobs', { type: 'build', projectId, executionKey: logicalKey, files });
   const { data, error } = await supabaseAdmin.from('builds').insert({
-    project_id: projectId, owner_id: ownerId, runner_job_id: job.jobId, version_number: v?.number ?? null,
+    project_id: projectId, owner_id: ownerId, runner_job_id: job.jobId, execution_key: logicalKey, version_number: v?.number ?? null,
     attempt: 1, max_attempts: MAX_BUILD_ATTEMPTS,
   }).select('*').single();
+  if (error?.code === '23505') {
+    const { data: existing } = await supabaseAdmin.from('builds').select('*').eq('execution_key', logicalKey).maybeSingle();
+    if (existing) return existing;
+  }
   if (error) throw new HttpError(500, 'Could not record build');
   await logActivity(ownerId, projectId, actor, 'preview.build_started', { buildId: data.id });
   return data;
@@ -29,14 +39,15 @@ export async function startBuild(ownerId: string, projectId: string, actor: Acto
 /** Polls the runner for progress and persists it. Safe to call repeatedly. */
 export async function refreshBuild(row: any) {
   if (TERMINAL.has(row.status)) return row;
+  const logicalKey = row.execution_key ?? `build:${row.id}`;
   let j: { status: string; logs?: string[]; previewUrl?: string; error?: string };
   try {
     j = await runnerRequest('GET', `/jobs/${encodeURIComponent(row.runner_job_id)}?projectId=${row.project_id}`);
   } catch (e: any) {
     if (retryAllowed(row.attempt ?? 1, row.max_attempts ?? MAX_BUILD_ATTEMPTS)) {
       const files = await collectContents(row.project_id);
-      const retry = await runnerRequest<{ jobId: string }>('POST', '/jobs', { type: 'build', projectId: row.project_id, files });
-      const { data } = await supabaseAdmin.from('builds').update({ runner_job_id: retry.jobId, status: 'queued', attempt: (row.attempt ?? 1) + 1, last_error: redactError(e?.message) }).eq('id', row.id).select('*').single();
+      const retry = await runnerRequest<{ jobId: string }>('POST', '/jobs', { type: 'build', projectId: row.project_id, executionKey: logicalKey, files });
+      const { data } = await supabaseAdmin.from('builds').update({ runner_job_id: retry.jobId, execution_key: logicalKey, status: 'queued', attempt: (row.attempt ?? 1) + 1, last_error: redactError(e?.message) }).eq('id', row.id).select('*').single();
       return data ?? row;
     }
     const { data } = await supabaseAdmin.from('builds').update({ status: 'failed', error: redactError(e?.message), last_error: redactError(e?.message), finished_at: new Date().toISOString() }).eq('id', row.id).select('*').single();
@@ -45,8 +56,8 @@ export async function refreshBuild(row: any) {
   const status = ['queued', 'installing', 'building', 'ready', 'failed'].includes(j.status) ? j.status : 'building';
   if (status === 'failed' && retryAllowed(row.attempt ?? 1, row.max_attempts ?? MAX_BUILD_ATTEMPTS)) {
     const files = await collectContents(row.project_id);
-    const retry = await runnerRequest<{ jobId: string }>('POST', '/jobs', { type: 'build', projectId: row.project_id, files });
-    const { data } = await supabaseAdmin.from('builds').update({ runner_job_id: retry.jobId, status: 'queued', attempt: (row.attempt ?? 1) + 1, last_error: redactError(j.error) }).eq('id', row.id).select('*').single();
+    const retry = await runnerRequest<{ jobId: string }>('POST', '/jobs', { type: 'build', projectId: row.project_id, executionKey: logicalKey, files });
+    const { data } = await supabaseAdmin.from('builds').update({ runner_job_id: retry.jobId, execution_key: logicalKey, status: 'queued', attempt: (row.attempt ?? 1) + 1, last_error: redactError(j.error) }).eq('id', row.id).select('*').single();
     return data ?? row;
   }
   const done = TERMINAL.has(status);

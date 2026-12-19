@@ -80,7 +80,7 @@ export async function quarantineCorruptJournal(file: string) {
   return backup;
 }
 
-export type PersistenceHealth = { status: 'healthy' | 'degraded'; lastError?: string; degradedSince?: string };
+export type PersistenceHealth = { status: 'healthy' | 'degraded'; pendingWrites: number; lastError?: string; degradedSince?: string };
 
 /**
  * Serializes journal writes without permanently poisoning the queue after one failure.
@@ -89,19 +89,26 @@ export type PersistenceHealth = { status: 'healthy' | 'degraded'; lastError?: st
  */
 export function createPersistenceScheduler(save: () => Promise<void>) {
   let chain: Promise<void> = Promise.resolve();
-  let health: PersistenceHealth = { status: 'healthy' };
+  let pendingWrites = 0;
+  let health: PersistenceHealth = { status: 'healthy', pendingWrites: 0 };
   const persist = () => {
+    pendingWrites += 1;
+    if (health.status !== 'degraded') health.degradedSince = new Date().toISOString();
+    health = { ...health, status: 'degraded', pendingWrites, lastError: 'Journal write pending' };
     chain = chain.catch(() => undefined).then(async () => {
       try {
         await save();
-        health = { status: 'healthy' };
+        pendingWrites -= 1;
+        health = pendingWrites === 0
+          ? { status: 'healthy', pendingWrites: 0 }
+          : { ...health, status: 'degraded', pendingWrites };
       } catch (e: any) {
-        if (health.status !== 'degraded') health.degradedSince = new Date().toISOString();
-        health = { ...health, status: 'degraded', lastError: String(e?.message ?? e).slice(0, 500) };
+        pendingWrites -= 1;
+        health = { ...health, status: 'degraded', pendingWrites, lastError: String(e?.message ?? e).slice(0, 500) };
         throw e;
       }
     });
     return chain;
   };
-  return { persist, getHealth: () => ({ ...health }) };
+  return { persist, flush: () => chain, getHealth: () => ({ ...health }) };
 }

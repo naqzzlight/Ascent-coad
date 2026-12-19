@@ -44,13 +44,17 @@ test('invalid journal structure is rejected, not treated as empty state', async 
 
 test('persistence scheduler recovers after one write failure and reports degraded state', async () => {
   let attempts = 0;
+  let release;
   const scheduler = createPersistenceScheduler(async () => {
     attempts += 1;
     if (attempts === 1) throw new Error('disk temporarily unavailable');
+    if (release) await release;
   });
   await assert.rejects(() => scheduler.persist(), /disk temporarily unavailable/);
   assert.strictEqual(scheduler.getHealth().status, 'degraded');
-  await scheduler.persist();
+  const pending = scheduler.persist();
+  assert.strictEqual(scheduler.getHealth().status, 'degraded');
+  await pending;
   assert.strictEqual(attempts, 2);
   assert.strictEqual(scheduler.getHealth().status, 'healthy');
 });

@@ -41,14 +41,29 @@ async function execute(approval: any): Promise<{ status: ExecStatus; result: any
   try {
     switch (approval.operation) {
       case 'delete_file': {
-        await deleteFile(approval.project_id, approval.payload.path);
+        let alreadyAbsent = false;
+        try { await readFile(approval.project_id, approval.payload.path); }
+        catch (e: any) {
+          if (e?.status === 404 && e?.code === 'not_found') alreadyAbsent = true;
+          else throw e;
+        }
+        // On the first attempt, absence is ambiguous and must not be treated as success.
+        if (alreadyAbsent && Number(approval.execution_attempts ?? 1) <= 1) throw new Error('File not found');
+        if (!alreadyAbsent) await deleteFile(approval.project_id, approval.payload.path);
+        // commit() is manifest-idempotent: it creates no duplicate version if recovery already committed.
         const v = await commit(approval.project_id, `Delete ${approval.payload.path}`, actor);
-        return { status: 'done', result: { version: v.number } };
+        return { status: 'done', result: { version: v.number, alreadyApplied: alreadyAbsent } };
       }
       case 'write_file': {
-        await writeFile(approval.project_id, approval.payload.path, approval.payload.content);
+        let current: string | undefined;
+        try { current = await readFile(approval.project_id, approval.payload.path); }
+        catch (e: any) {
+          if (!(e?.status === 404 && e?.code === 'not_found')) throw e;
+        }
+        if (current !== approval.payload.content) await writeFile(approval.project_id, approval.payload.path, approval.payload.content);
+        // A same-content replay is safe; commit() returns the existing version for an unchanged manifest.
         const v = await commit(approval.project_id, approval.payload.message || `Update ${approval.payload.path}`, actor);
-        return { status: 'done', result: { version: v.number } };
+        return { status: 'done', result: { version: v.number, alreadyApplied: current === approval.payload.content } };
       }
       case 'build_preview': {
         if (!runnerConfigured()) return { status: 'not_configured', result: { note: 'Execution runner not configured; nothing was built.' } };
@@ -129,9 +144,14 @@ export async function recoverApprovedApprovals() {
     // Backfill an identity before any retry so legacy rows cannot create duplicate runner jobs.
     let ap = raw;
     if (!ap.execution_key) {
-      const { data: keyed } = await supabaseAdmin.from('approvals').update({ execution_key: `approval:${ap.id}` })
+      const { data: keyed } = await supabaseAdmin.from('approvals').update({ execution_key: `approval:${ap.id}`, execution_attempts: Number(ap.execution_attempts ?? 0) })
         .eq('id', ap.id).is('execution_key', null).select('*').maybeSingle();
-      ap = keyed ?? { ...ap, execution_key: `approval:${ap.id}` };
+      ap = keyed ?? { ...ap, execution_key: `approval:${ap.id}`, execution_attempts: Number(ap.execution_attempts ?? 0) };
+    }
+    if (ap.execution_key) {
+      const { data: attempted } = await supabaseAdmin.from('approvals').update({ execution_attempts: Number(ap.execution_attempts ?? 0) + 1 })
+        .eq('id', ap.id).in('execution_status', ['none', 'running', 'recoverable', 'finalizing']).select('*').maybeSingle();
+      ap = attempted ?? { ...ap, execution_attempts: Number(ap.execution_attempts ?? 0) + 1 };
     }
     if (['run_command', 'install_dependency'].includes(ap.operation) && ap.execution_result?.jobId) await refreshExecution(ap.owner_id, ap.id).catch(() => undefined);
     else {

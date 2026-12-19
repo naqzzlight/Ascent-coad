@@ -34,6 +34,7 @@ interface Job {
 }
 const jobs = new Map<string, Job>();
 const queue: Job[] = [];
+const executionReservations = new Map<string, Promise<Job>>();
 let active = 0;
 const persistence = createPersistenceScheduler(() => {
   const snapshot = { version: 1 as const, jobs: Object.fromEntries(jobs) as Record<string, DurableJob>, queue: queue.map((j) => j.id) };
@@ -84,12 +85,12 @@ async function runJob(j: Job) {
     if (j.type === 'build') {
       if (await exists(path.join(j.dir, 'package.json'))) {
         j.status = 'installing';
-        persistBestEffort();
+        await persist();
         // Network is needed only here, and install scripts are disabled.
         let code = await dockerRun(j, 'install', { network: true }, ['npm', 'install', '--ignore-scripts', '--no-audit', '--no-fund']);
         if (code) throw new Error('Dependency install failed');
         j.status = 'building';
-        persistBestEffort();
+        await persist();
         await chmodAll(j.dir);
         code = await dockerRun(j, 'build', { network: false }, ['npm', 'run', 'build']);
         if (code) throw new Error('Build failed');
@@ -104,10 +105,10 @@ async function runJob(j: Job) {
         throw new Error('Project has neither package.json nor index.html');
       }
       j.status = 'ready';
-      persistBestEffort();
+      await persist();
     } else if (j.type === 'install') {
       j.status = 'installing';
-      persistBestEffort();
+      await persist();
       const before = await readFile(path.join(j.dir, 'package.json'), 'utf8').catch(() => null);
       if (before === null) throw new Error('Project has no package.json');
       const code = await dockerRun(j, 'install', { network: true }, ['npm', 'install', '--ignore-scripts', '--no-audit', '--no-fund', j.pkg!]);
@@ -117,17 +118,18 @@ async function runJob(j: Job) {
         const after = await readFile(path.join(j.dir, f), 'utf8').catch(() => null);
         if (after !== null && (f !== 'package.json' || after !== before)) j.changedFiles[f] = after;
       }
-      persistBestEffort();
       j.status = 'done';
+      await persist();
     } else {
       j.status = 'running';
-      persistBestEffort();
+      await persist();
       const code = await dockerRun(j, 'cmd', { network: false }, ['sh', '-c', j.command!]); // runs INSIDE the container
       if (code) throw new Error(`Command exited with code ${code}`);
       j.status = 'done';
+      await persist();
     }
   } catch (e: any) {
-    j.status = 'failed';
+    j.status = persistence.getHealth().status === 'degraded' ? 'reconciliation_required' : 'failed';
     j.error = e?.message ?? 'Job failed';
     persistBestEffort();
   } finally {
@@ -139,6 +141,13 @@ async function runJob(j: Job) {
 
 function pump() {
   while (active < MAX_JOBS && queue.length) { active++; void runJob(queue.shift()!); }
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
 }
 
 /* ---------- API (signed requests from the Ascent backend only) ---------- */
@@ -162,13 +171,21 @@ api.post('/jobs', async (req, res) => {
   if (b.type === 'install' && !(typeof b.package === 'string' && validPackage(b.package))) return res.status(400).json({ error: 'Invalid package name' });
   if (b.type === 'command' && !(typeof b.command === 'string' && b.command.length <= 500)) return res.status(400).json({ error: 'Invalid command' });
   const executionKey = typeof b.executionKey === 'string' && /^[a-zA-Z0-9._:-]{1,160}$/.test(b.executionKey) ? b.executionKey : undefined;
-  if (executionKey) {
+  const reservationKey = executionKey ? `${b.projectId}:${executionKey}` : undefined;
+  if (reservationKey) {
     const existing = [...jobs.values()].find((j) => j.executionKey === executionKey && j.projectId === b.projectId);
     if (existing) return res.status(200).json({ jobId: existing.id, status: existing.status, existing: true });
+    const pending = executionReservations.get(reservationKey);
+    if (pending) {
+      try { const j = await pending; return res.status(200).json({ jobId: j.id, status: j.status, existing: true }); }
+      catch { return res.status(503).json({ error: 'Runner could not reserve execution identity' }); }
+    }
   }
   if (queue.length >= 20) return res.status(429).json({ error: 'Runner busy' });
 
   const id = randomBytes(16).toString('hex'); // unguessable; also the preview subdomain
+  const reservation = reservationKey ? deferred<Job>() : undefined;
+  if (reservationKey && reservation) executionReservations.set(reservationKey, reservation.promise);
   const dir = path.join(WORK, id);
   await mkdir(dir, { recursive: true });
   for (const [rel, content] of entries) {
@@ -186,8 +203,12 @@ api.post('/jobs', async (req, res) => {
     jobs.delete(id);
     const i = queue.indexOf(job); if (i >= 0) queue.splice(i, 1);
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    reservation?.reject(e);
+    if (reservationKey) executionReservations.delete(reservationKey);
     return res.status(503).json({ error: 'Runner state could not be durably persisted' });
   }
+  reservation?.resolve(job);
+  if (reservationKey) executionReservations.delete(reservationKey);
   pump();
   res.status(202).json({ jobId: id, status: job.status });
 });
@@ -272,6 +293,14 @@ setInterval(() => {
     }
   }
 }, 60_000).unref();
+
+const shutdown = async (signal: string) => {
+  console.log(`Received ${signal}; flushing runner journal before shutdown`);
+  try { await persistence.flush(); } catch (e: any) { console.error(`Runner journal flush failed: ${e?.message ?? e}`); }
+  process.exit(0);
+};
+process.once('SIGTERM', () => { void shutdown('SIGTERM'); });
+process.once('SIGINT', () => { void shutdown('SIGINT'); });
 
 async function start() {
   await mkdir(WORK, { recursive: true });
